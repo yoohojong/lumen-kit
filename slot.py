@@ -22,6 +22,20 @@ SEED_HOURS = 24
 CRON = re.compile(r"^\s*(\d{1,2})\s+(\d{1,2})\s+\*\s+\*\s+\*\s*$")
 
 
+def platform(env):
+    """'github' (GitHub Actions server) | 'railway' (Railway server) | '' (anywhere else = home PC etc. -> stop).
+    Railway is told apart only by the ids Railway itself injects into every deployment (both must be non-empty)."""
+    if env.get("GITHUB_ACTIONS") == "true":
+        return "github"
+    if str(env.get("RAILWAY_PROJECT_ID") or "").strip() and str(env.get("RAILWAY_ENVIRONMENT_ID") or "").strip():
+        return "railway"
+    return ""
+
+
+def on_runner(env):
+    return platform(env) != ""
+
+
 def slot_time(cron, now):
     m = CRON.match(cron or "")
     if not m:
@@ -52,11 +66,14 @@ def first_try(env):
 
 
 def mode_a(env, now):
-    ev = env.get("GITHUB_EVENT_NAME")
-    if ev not in EVENTS_A:
-        return "", f"event {ev or '-'}"
-    if not first_try(env):
-        return "", f"attempt {env.get('GITHUB_RUN_ATTEMPT')}"
+    if platform(env) == "railway":
+        pass  # no event name / attempt number on Railway - the slot + window checks below still apply
+    else:
+        ev = env.get("GITHUB_EVENT_NAME")
+        if ev not in EVENTS_A:
+            return "", f"event {ev or '-'}"
+        if not first_try(env):
+            return "", f"attempt {env.get('GITHUB_RUN_ATTEMPT')}"
     if env.get("SLOT_CRON", "") not in SLOTS:
         return "", f"bad slot '{env.get('SLOT_CRON', '')}'"
     s = slot_time(env.get("SLOT_CRON", ""), now)
@@ -69,6 +86,8 @@ def mode_a(env, now):
 
 
 def mode_b(env):
+    if platform(env) != "github":
+        return "", "b is GitHub only"
     ev = env.get("GITHUB_EVENT_NAME")
     if ev != "workflow_dispatch":
         return "", f"event {ev or '-'}"
@@ -157,6 +176,67 @@ def claim_b(env, now, runner, repo, workflow):
     return "ok", f"{why} #{before + 1} today", False
 
 
+DAY_MAX = 6  # runs per KST day across GitHub + Railway together (the 6 slots of a.yml)
+CLAIMS = "claims.json"
+GH_API = "https://api.github.com/"
+
+
+def http_runner(args):
+    """Same shape as gh_runner but reads the public GitHub API with no login (this repo is public)."""
+    import urllib.request
+    try:
+        if len(args) != 2 or args[0] != "api":
+            return 1, ""
+        req = urllib.request.Request(GH_API + args[1], headers={"Accept": "application/vnd.github+json", "User-Agent": "lumen-kit"})
+        with urllib.request.urlopen(req, timeout=30) as r:
+            return 0, r.read().decode("utf-8")
+    except Exception:
+        return 1, ""
+
+
+def _kst_day(now):
+    return now.astimezone(KST).strftime("%Y-%m-%d")
+
+
+def claim_r(env, now, state_dir, runner, repo, workflow):
+    """Railway slot claim -> (slot, why, unread). One Railway run per slot, and GitHub + Railway together
+    never exceed DAY_MAX runs in the KST day / never both run the same slot (no doubled naver requests)."""
+    if platform(env) != "railway":
+        return "", "not railway", False
+    ok, why = mode_a(env, now)
+    if not ok:
+        return "", why, False
+    s = slot_time(env.get("SLOT_CRON", ""), now)
+    key = slot_key(env, now)
+    day = _kst_day(now)
+    path = Path(state_dir) / CLAIMS
+    try:
+        claims = json.loads(path.read_text(encoding="utf-8")) if path.exists() else {}
+        if not isinstance(claims, dict):
+            raise ValueError("claims shape")
+    except (OSError, ValueError):
+        return "", f"{why} - claims unreadable", True
+    mine = [k for k in claims.get(day, []) if isinstance(k, str)]
+    if key in mine:
+        return "", f"{why} - taken by railway", False
+    day0 = now.astimezone(KST).replace(hour=0, minute=0, second=0, microsecond=0).astimezone(UTC)
+    seen = _runs(runner, repo, workflow, min(day0, s - timedelta(minutes=EARLY_MINUTES)), EVENTS_A)
+    if seen is None:
+        return "", f"{why} - run list unread", True
+    gh_slot = [i for t, i in seen if s - timedelta(minutes=EARLY_MINUTES) <= t < s + timedelta(hours=window_hours(env))]
+    if gh_slot:
+        return "", f"{why} - taken by github {', '.join(map(str, gh_slot))}", False
+    gh_day = sum(1 for t, i in seen if t >= day0)
+    if gh_day + len(mine) >= DAY_MAX:
+        return "", f"{why} - day full github {gh_day} + railway {len(mine)}", False
+    claims = {day: mine + [key]}  # older days dropped
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(".tmp")
+    tmp.write_text(json.dumps(claims), encoding="utf-8")
+    os.replace(tmp, path)
+    return key, why, False
+
+
 def load_prev(state_dir):
     try:
         v = json.loads((Path(state_dir) / PREV).read_text(encoding="utf-8"))
@@ -168,7 +248,7 @@ def load_prev(state_dir):
 def save_prev(state_dir, result, blocked=None):
     p = Path(state_dir) / PREV
     p.parent.mkdir(parents=True, exist_ok=True)
-    v = {"r": result, "t": datetime.now(UTC).isoformat(timespec="seconds"), "id": os.environ.get("GITHUB_RUN_ID", "")}
+    v = {"r": result, "t": datetime.now(UTC).isoformat(timespec="seconds"), "id": os.environ.get("GITHUB_RUN_ID") or os.environ.get("RAILWAY_DEPLOYMENT_ID", "")}
     if result == "done":
         v["blocked"] = bool(blocked)
     tmp = p.with_suffix(".tmp")
@@ -213,6 +293,8 @@ def cap(kind, env, now, prev, want):
 
 
 def hard_cap(env, want):
+    if platform(env) == "railway":
+        return _cap(want, A_RUN) if env.get("SLOT_OK") and env.get("SLOT_OK") == slot_key(env, datetime.now(UTC)) else 0
     ev, ref = env.get("GITHUB_EVENT_NAME"), env.get("GITHUB_WORKFLOW_REF", "")
     if not first_try(env) or ev not in EVENTS_A:
         return 0

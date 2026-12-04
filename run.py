@@ -25,7 +25,7 @@ class NotOnRunner(RuntimeError):
 
 
 def require_runner():
-    if os.environ.get("GITHUB_ACTIONS") != "true":
+    if not S.on_runner(os.environ):
         raise NotOnRunner("runner only")
 
 
@@ -186,7 +186,7 @@ def main(argv=None):
     p.add_argument("--base", type=float, default=5.0)
     p.add_argument("--max", type=int, default=MAX_PER_RUN)
     a = p.parse_args(argv)
-    if os.environ.get("GITHUB_ACTIONS") != "true":
+    if not S.on_runner(os.environ):
         print("runner only", file=sys.stderr)
         return 2
     sys.path.insert(0, str(Path(__file__).resolve().parent))
