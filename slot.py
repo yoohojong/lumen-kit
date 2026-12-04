@@ -86,7 +86,7 @@ def mode_a(env, now):
 
 
 def mode_b(env):
-    if platform(env) != "github":
+    if platform(env) == "railway":
         return "", "b is GitHub only"
     ev = env.get("GITHUB_EVENT_NAME")
     if ev != "workflow_dispatch":
