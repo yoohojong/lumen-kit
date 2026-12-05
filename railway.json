@@ -1,0 +1,11 @@
+{
+  "$schema": "https://railway.com/railway.schema.json",
+  "build": {
+    "watchPatterns": ["*.py", "lib/**", "requirements.txt", "railway.json"]
+  },
+  "deploy": {
+    "startCommand": "python railway_run.py",
+    "cronSchedule": "15 15,19,23,3,7,11 * * *",
+    "restartPolicyType": "NEVER"
+  }
+}

@@ -32,6 +32,24 @@ def platform(env):
     return ""
 
 
+WHERE = "where.txt"
+TURNS = ("github", "railway")
+
+
+def where(text):
+    """Turn switch data/where.txt -> 'github' | 'railway' | '' (unknown value = do not guess)."""
+    v = str(text or "").strip().lower()
+    return "github" if v == "" else v if v in TURNS else ""
+
+
+def local_turn(root=None):
+    p = Path(root or Path(__file__).resolve().parent) / "data" / WHERE
+    try:
+        return where(p.read_text(encoding="utf-8")) if p.exists() else "github"
+    except (OSError, UnicodeDecodeError):
+        return ""
+
+
 def on_runner(env):
     return platform(env) != ""
 
@@ -139,11 +157,14 @@ def _runs(runner, repo, workflow, since, events):
     return out
 
 
-def claim_a(env, now, runner, repo, workflow):
-    """-> (slot, why, unread)."""
+def claim_a(env, now, runner, repo, workflow, turn=None):
+    """-> (slot, why, unread). Timed runs rest while the turn switch says railway."""
     ok, why = mode_a(env, now)
     if not ok:
         return "", why, False
+    turn = local_turn() if turn is None else turn
+    if turn != "github":
+        return "", f"{why} - turn {turn or 'unknown'}", turn == ""
     s = slot_time(env.get("SLOT_CRON", ""), now)
     start, end = s - timedelta(minutes=EARLY_MINUTES), s + timedelta(hours=window_hours(env))
     seen = _runs(runner, repo, workflow, start, EVENTS_A)
@@ -198,14 +219,16 @@ def _kst_day(now):
     return now.astimezone(KST).strftime("%Y-%m-%d")
 
 
-def claim_r(env, now, state_dir, runner, repo, workflow):
-    """Railway slot claim -> (slot, why, unread). One Railway run per slot, and GitHub + Railway together
-    never exceed DAY_MAX runs in the KST day / never both run the same slot (no doubled naver requests)."""
+def claim_r(env, now, state_dir, runner, repo, workflow, turn="github"):
+    """Railway slot claim -> (slot, why, unread). Runs only while the turn switch says railway; one Railway run per slot,
+    and GitHub + Railway together never exceed DAY_MAX runs in the KST day / never both run the same slot."""
     if platform(env) != "railway":
         return "", "not railway", False
     ok, why = mode_a(env, now)
     if not ok:
         return "", why, False
+    if turn != "railway":
+        return "", f"{why} - turn {turn or 'unknown'}", turn == ""
     s = slot_time(env.get("SLOT_CRON", ""), now)
     key = slot_key(env, now)
     day = _kst_day(now)
